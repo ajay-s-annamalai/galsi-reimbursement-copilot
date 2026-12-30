@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentName, Check, Match, Plan, Profile, Retrieved, Value } from "@/lib/schemas";
 import AgentBoard from "./AgentBoard";
+import ApiKey from "./ApiKey";
 import ConfirmScreen from "./ConfirmScreen";
 import MatchScreen from "./MatchScreen";
 import PlanScreen from "./PlanScreen";
@@ -223,6 +224,7 @@ export default function Copilot() {
             </button>
           )}
         </header>
+        <ApiKey />
         <nav className="steps" aria-label="Progress">
           {STEPS.map((step, i) => (
             <button

@@ -9,6 +9,7 @@ import type {
   Retrieved,
   Value,
 } from "@/lib/schemas";
+import { KEY_HEADER } from "@/lib/key";
 
 export type Step = "start" | "confirm" | "match" | "plan";
 
@@ -93,15 +94,36 @@ export function save(file: CaseFile) {
   }
 }
 
+const API_KEY = "galsi-api-key";
+
+// Kept apart from the case file, so it never ends up in saved results or the printed plan.
+export function loadKey(): string {
+  try {
+    return sessionStorage.getItem(API_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveKey(key: string) {
+  try {
+    if (key) sessionStorage.setItem(API_KEY, key);
+    else sessionStorage.removeItem(API_KEY);
+  } catch {
+    return;
+  }
+}
+
 export async function callAgent<T>(
   name: AgentName,
   input: unknown,
   onProgress: (text: string) => void,
   signal: AbortSignal,
 ): Promise<{ data: T; retrieved: Retrieved[] }> {
+  const key = loadKey();
   const response = await fetch(`/api/agent/${name}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(key ? { [KEY_HEADER]: key } : {}) },
     body: JSON.stringify(input),
     signal,
   });

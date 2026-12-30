@@ -5,8 +5,10 @@ Turns a medical device's 510(k) summary into a sourced draft reimbursement plan.
 ## Run it
 
 1. `npm install`
-2. Paste your Claude API key after `ANTHROPIC_API_KEY=` in `.env.local`. If that file is missing, copy `.env.example` to `.env.local`.
-3. `npm run dev`, then open http://localhost:3000
+2. `npm run dev`, then open http://localhost:3000
+3. Paste your Claude API key at the top of the page. It stays in that browser tab until you close it.
+
+To avoid pasting it each time, copy `.env.example` to `.env.local` and put the key after `ANTHROPIC_API_KEY=`. A key pasted in the page is used first.
 
 Set a spending limit on the key in the Claude Console. The app runs only on your computer. Add a login before hosting it anywhere, because anyone who can open it can spend your credit.
 

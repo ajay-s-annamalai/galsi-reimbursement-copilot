@@ -24,7 +24,7 @@ import {
   type Verdict,
 } from "./schemas";
 
-type Context = { emit: (text: string) => void; signal: AbortSignal };
+type Context = { emit: (text: string) => void; signal: AbortSignal; apiKey?: string };
 
 const FDA_FILES = ["accessdata.fda.gov"];
 const GOVERNMENT = ["cms.gov", "fda.gov", "federalregister.gov", "medicare.gov"];
@@ -134,6 +134,7 @@ ${DATA_RULE}`,
     agent: "intake",
     emit: ctx.emit,
     signal: ctx.signal,
+    apiKey: ctx.apiKey,
     fetch: mustFetch ? { domains: FDA_FILES, maxUses: 1 } : undefined,
   });
 
@@ -281,6 +282,7 @@ ${DATA_RULE}`,
     agent: "match",
     emit: ctx.emit,
     signal: ctx.signal,
+    apiKey: ctx.apiKey,
     localTools: fdaTools,
     fetch: { domains: FDA_FILES, maxUses: 1 },
   });
@@ -395,6 +397,7 @@ ${DATA_RULE}`,
     agent: "plan",
     emit: ctx.emit,
     signal: ctx.signal,
+    apiKey: ctx.apiKey,
     localTools: [coverageTool],
     search: { domains: [...GOVERNMENT, ...INSURERS, ...CODING, ...RESEARCH], maxUses: 3 },
     fetch: { domains: [...GOVERNMENT, ...INSURERS, ...CODING, ...RESEARCH], maxUses: 2 },
@@ -428,6 +431,7 @@ ${DATA_RULE}`,
     agent: "value",
     emit: ctx.emit,
     signal: ctx.signal,
+    apiKey: ctx.apiKey,
     search: { domains: [...RESEARCH, ...GOVERNMENT], maxUses: 3 },
     fetch: { domains: [...RESEARCH, ...GOVERNMENT], maxUses: 1 },
   });
@@ -516,6 +520,7 @@ ${DATA_RULE}`,
       agent: "checker",
       emit: ctx.emit,
       signal: ctx.signal,
+    apiKey: ctx.apiKey,
       fetch: { domains: hosts, maxUses: 3 },
     });
     for (const { id } of toRead) {

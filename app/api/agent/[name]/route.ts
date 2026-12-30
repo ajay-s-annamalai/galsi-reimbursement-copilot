@@ -1,4 +1,5 @@
 import * as agents from "@/lib/agents";
+import { KEY_HEADER } from "@/lib/key";
 import type { AgentEvent, AgentName, Retrieved } from "@/lib/schemas";
 
 export const dynamic = "force-dynamic";
@@ -6,7 +7,7 @@ export const maxDuration = 600;
 
 type Run = (
   input: any,
-  ctx: { emit: (text: string) => void; signal: AbortSignal },
+  ctx: { emit: (text: string) => void; signal: AbortSignal; apiKey?: string },
 ) => Promise<{ data: unknown; retrieved: Retrieved[] }>;
 
 const RUNS: Record<AgentName, Run> = {
@@ -37,6 +38,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ nam
         const result = await RUNS[name as AgentName](input, {
           emit: (text) => send({ type: "progress", text }),
           signal: abort.signal,
+          apiKey: request.headers.get(KEY_HEADER) ?? undefined,
         });
         send({ type: "result", ...result });
       } catch (error) {

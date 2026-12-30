@@ -26,6 +26,7 @@ type Options<T extends z.ZodType> = {
   agent: AgentName;
   emit: (text: string) => void;
   signal: AbortSignal;
+  apiKey?: string;
   localTools?: LocalTool[];
   search?: { domains: string[]; maxUses: number };
   fetch?: { domains: string[]; maxUses: number };
@@ -71,12 +72,13 @@ function withoutBlockedSites<T extends z.ZodType>(options: Options<T>, error: un
 }
 
 async function runOnce<T extends z.ZodType>(options: Options<T>) {
-  if (!process.env.ANTHROPIC_API_KEY?.trim()) {
+  const apiKey = options.apiKey?.trim() || process.env.ANTHROPIC_API_KEY?.trim();
+  if (!apiKey) {
     throw new AgentError(
-      "No Claude API key found. Paste your key into .env.local, then restart the app.",
+      "No Claude API key found. Paste your key at the top of the page, then retry.",
     );
   }
-  const client = new Anthropic();
+  const client = new Anthropic({ apiKey, authToken: null });
   const { model, effort } = MODELS[options.agent];
   const format = zodOutputFormat(options.schema);
   const retrieved = new Map<string, Retrieved>();
@@ -278,7 +280,7 @@ function friendly(error: unknown): Error {
     return new AgentError("The answer came back incomplete twice. Try this step again.");
   }
   if (error instanceof Anthropic.AuthenticationError) {
-    return new AgentError("Claude rejected the API key. Check it in .env.local, then restart the app.");
+    return new AgentError("Claude rejected the API key. Change it at the top of the page, then retry.");
   }
   if (error instanceof Anthropic.PermissionDeniedError) {
     return new AgentError("This API key doesn't have access to the Claude model the app uses.");
