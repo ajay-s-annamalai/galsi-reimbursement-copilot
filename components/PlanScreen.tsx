@@ -208,7 +208,9 @@ export default function PlanScreen({
                   <div className={`card ${doubt(key)}`} key={key}>
                     <h3>{label}</h3>
                     <strong className="figure">
-                      {f.found ? span(f.low, f.high, money ? dollars : (n) => n.toLocaleString("en-US")) : "Not found"}
+                      {f.found
+                        ? span(f.low, f.high, money ? dollars : (n) => n.toLocaleString("en-US"))
+                        : !money && value.marketEstimatesDeferred ? "Deferred" : "Not found"}
                     </strong>
                     {f.found && (
                       <small>

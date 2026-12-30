@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentName, Check, Match, Plan, Profile, Retrieved, Value } from "@/lib/schemas";
+import { researchMode } from "@/lib/research-mode";
 import AgentBoard from "./AgentBoard";
 import ApiKey from "./ApiKey";
 import ConfirmScreen from "./ConfirmScreen";
@@ -9,6 +10,7 @@ import MatchScreen from "./MatchScreen";
 import PlanScreen from "./PlanScreen";
 import PrintPlan from "./PrintPlan";
 import StartScreen, { type StartInput } from "./StartScreen";
+import TokenTelemetry, { useTokenTelemetry } from "./TokenTelemetry";
 import { callAgent, EMPTY, load, save, type CaseFile, type Step } from "./state";
 
 const STEPS: { id: Step; label: string }[] = [
@@ -25,6 +27,7 @@ export default function Copilot() {
   const current = useRef(file);
   const running = useRef<Partial<Record<AgentName, AbortController>>>({});
   const lastStart = useRef<StartInput | null>(null);
+  const telemetry = useTokenTelemetry();
 
   const update = useCallback((change: Partial<CaseFile> | ((f: CaseFile) => Partial<CaseFile>)) => {
     const patch = typeof change === "function" ? change(current.current) : change;
@@ -68,6 +71,8 @@ export default function Copilot() {
         input,
         (text) => !abort.signal.aborted && setAgent(name, { text }),
         abort.signal,
+        current.current.mode,
+        telemetry.record,
       );
       if (abort.signal.aborted) return null;
       setAgent(name, { status: "done", text: "Done", ms: Date.now() - startedAt });
@@ -93,6 +98,7 @@ export default function Copilot() {
     update({
       ...EMPTY,
       agents: current.current.agents,
+      mode: current.current.mode,
       record: input.record,
       relation: input.relation,
       description: input.text,
@@ -158,7 +164,7 @@ export default function Copilot() {
 
   async function runResearch(picked: string | null, before: CaseFile["before"] = null) {
     stop("checker");
-    update({ step: "plan", picked, plan: null, value: null, check: null, before });
+    update({ step: "plan", picked, plan: null, value: null, check: null, before, retrieved: EMPTY.retrieved });
     const [plan, value] = await Promise.all([runPlan(), runValue()]);
     if (plan || value) await checkWhenSettled();
   }
@@ -197,7 +203,7 @@ export default function Copilot() {
     if (pdfUrl) URL.revokeObjectURL(pdfUrl);
     setPdfUrl(null);
     lastStart.current = null;
-    update(EMPTY);
+    update({ ...EMPTY, mode: current.current.mode });
   }
 
   const reached = (step: Step) =>
@@ -238,6 +244,18 @@ export default function Copilot() {
           ))}
         </nav>
         <AgentBoard agents={file.agents} onRetry={retry} canRetry={canRetry} />
+        <label className="research-mode">
+          Research depth
+          <select
+            value={file.mode}
+            disabled={Object.values(file.agents).some((agent) => agent.status === "working")}
+            onChange={(event) => update({ mode: researchMode(event.target.value) })}
+          >
+            <option value="quick">Quick</option>
+            <option value="standard">Standard</option>
+            <option value="deep">Deep (includes market estimates)</option>
+          </select>
+        </label>
         <main>
           {file.step === "start" && (
             <StartScreen busy={file.agents.intake.status === "working"} onStart={runIntake} />
@@ -273,6 +291,7 @@ export default function Copilot() {
         </main>
         <footer>
           A first draft for expert review. Not legal, billing or regulatory advice.
+          <TokenTelemetry rows={telemetry.rows} />
         </footer>
       </div>
       {file.plan && <PrintPlan file={file} />}

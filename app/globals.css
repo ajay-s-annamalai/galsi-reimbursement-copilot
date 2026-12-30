@@ -182,6 +182,21 @@ main > .compare { margin-top: 0; }
 .compare tr + tr { border-top: 1px solid var(--line); }
 .changed { font-weight: 600; background: var(--accent-wash); padding-left: 10px; }
 footer { margin-top: 48px; color: var(--soft); font-size: 14px; }
+.research-mode { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; font-size: 14px; }
+.research-mode select { width: auto; max-width: 100%; padding: 4px 8px; }
+.telemetry-trigger { opacity: 0; margin-left: 8px; }
+footer:hover .telemetry-trigger, .telemetry-trigger:focus-visible { opacity: 1; }
+@media (hover: none) { .telemetry-trigger { opacity: 1; } }
+.telemetry { width: min(940px, calc(100% - 28px)); max-height: 85dvh; padding: 22px; border: 1px solid var(--line); border-radius: var(--radius); color: var(--ink); }
+.telemetry::backdrop { background: #14172b66; }
+.telemetry-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; margin-bottom: 12px; }
+.telemetry-distribution { list-style: none; padding: 0; margin-bottom: 20px; }
+.telemetry-distribution li { display: grid; grid-template-columns: 85px minmax(30px, 1fr) max-content; align-items: center; gap: 8px; }
+.telemetry-distribution progress { width: 100%; accent-color: var(--accent); }
+.telemetry-table { overflow-x: auto; margin-bottom: 12px; }
+.telemetry-table table { width: 100%; font-size: 14px; }
+.telemetry-table caption { text-align: left; font-weight: 600; }
+.telemetry-table tr + tr { border-top: 1px solid var(--line); }
 
 @media (max-width: 860px) {
   .board, .two, .three, .split, .line, .gap, .breakeven { grid-template-columns: 1fr; }

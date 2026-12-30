@@ -194,7 +194,7 @@ export const ValueSchema = z.object({
   similar_product_results: z.array(z.object({ finding: z.string(), source: Source })),
 });
 
-export type Value = z.infer<typeof ValueSchema>;
+export type Value = z.infer<typeof ValueSchema> & { marketEstimatesDeferred?: boolean };
 export type FigureT = z.infer<typeof Figure>;
 
 export const VERDICTS = ["supported", "partly", "not_supported", "could_not_open"] as const;
@@ -203,7 +203,7 @@ export const CheckSchema = z.object({
   verdicts: z.array(z.object({ id: z.string(), verdict: z.enum(VERDICTS), note: z.string() })),
 });
 
-export type Verdict = (typeof VERDICTS)[number] | "no_source" | "source_not_seen";
+export type Verdict = (typeof VERDICTS)[number] | "no_source" | "source_not_seen" | "not_reviewed";
 export type Check = {
   verdicts: Record<string, { verdict: Verdict; note: string; stale: boolean }>;
   bad_k_numbers: string[];
@@ -213,7 +213,20 @@ export type Retrieved = { url: string; title: string; note: string };
 
 export type AgentName = "intake" | "match" | "plan" | "value" | "checker";
 
+export type TokenUsage = {
+  agent: AgentName;
+  model: string;
+  input: number;
+  cacheWrite: number;
+  cacheRead: number;
+  output: number;
+  searches: number;
+  pageReads: number;
+  repair: boolean;
+};
+
 export type AgentEvent =
   | { type: "progress"; text: string }
+  | { type: "usage"; usage: TokenUsage }
   | { type: "result"; data: unknown; retrieved: Retrieved[] }
   | { type: "error"; message: string };

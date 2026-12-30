@@ -1,4 +1,4 @@
-import { FIELD_LABELS, type Profile } from "./schemas";
+import { FIELD_LABELS, type FactField, type Profile } from "./schemas";
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -23,20 +23,24 @@ export function redactor(profile: Pick<Profile, "company_name" | "product_name">
     );
 }
 
-export function safeProfile(profile: Profile) {
+const fieldsByPurpose = {
+  match: ["what_it_does", "condition", "patient_group", "technology", "care_setting", "clinician_action", "who_uses_it"],
+  plan: ["what_it_does", "condition", "patient_group", "clinician_action", "care_setting", "who_uses_it", "fda_status", "evidence_so_far", "what_it_replaces", "single_use_or_reusable", "who_pays"],
+  value: ["condition", "patient_group", "care_setting", "what_it_replaces", "who_uses_it", "who_pays"],
+} satisfies Record<string, FactField[]>;
+
+export function safeProfile(profile: Profile, purpose: keyof typeof fieldsByPurpose) {
   const hide = redactor(profile);
+  const fields = new Set<FactField>(fieldsByPurpose[purpose]);
   return {
     summary: hide(profile.one_line),
-    fda_product_codes: profile.product_codes,
-    facts: profile.facts.map((f) => ({
+    ...(purpose !== "value" ? { fda_product_codes: profile.product_codes } : {}),
+    facts: profile.facts.filter((f) =>
+      fields.has(f.field) && f.value && f.status !== "missing" && f.status !== "unsure" && f.quote_found !== false
+    ).map((f) => ({
       topic: FIELD_LABELS[f.field],
-      value:
-        f.status === "unsure"
-          ? "The founder is not sure"
-          : f.status === "missing" || !f.value || f.quote_found === false
-            ? "Not known"
-            : hide(f.value),
-      basis: f.quote_found === false ? "missing" : f.status,
+      value: hide(f.value),
+      basis: f.status,
       confidence: f.confidence,
     })),
   };

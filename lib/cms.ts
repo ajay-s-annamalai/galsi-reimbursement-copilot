@@ -24,7 +24,7 @@ let cache: { at: number; policies: Policy[] } | null = null;
 async function load(level: Policy["level"]): Promise<Policy[]> {
   const response = await fetch(`${API}/${REPORTS[level]}`, {
     signal: AbortSignal.timeout(20000),
-    cache: "no-store",
+    next: { revalidate: HOUR / 1000 },
   });
   if (!response.ok) throw new Error(`Medicare's coverage database returned ${response.status}`);
   const body = await response.json();

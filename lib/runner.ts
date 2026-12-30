@@ -1,8 +1,10 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
-import { hasFallback, MODELS } from "./models";
-import type { AgentName, Retrieved } from "./schemas";
+import { hasFallback, modelFor } from "./models";
+import { pickPassages } from "./pages";
+import type { ResearchMode } from "./research-mode";
+import type { AgentName, Retrieved, TokenUsage } from "./schemas";
 
 type Block = Anthropic.Beta.BetaContentBlockParam;
 
@@ -27,6 +29,9 @@ type Options<T extends z.ZodType> = {
   emit: (text: string) => void;
   signal: AbortSignal;
   apiKey?: string;
+  mode?: ResearchMode;
+  usage?: (usage: TokenUsage) => void;
+  localUses?: number;
   localTools?: LocalTool[];
   search?: { domains: string[]; maxUses: number };
   fetch?: { domains: string[]; maxUses: number };
@@ -38,19 +43,22 @@ const MAX_PAGE_TOKENS = 5000;
 export async function runAgent<T extends z.ZodType>(original: Options<T>) {
   let options = original;
   let narrowed = false;
-  for (let attempt = 0; ; attempt++) {
+  let receivedUsage = false;
+  const usage = (report: TokenUsage) => {
+    receivedUsage = true;
+    original.usage?.(report);
+  };
+  for (;;) {
     try {
-      return await runOnce(options);
+      return await runOnce({ ...options, usage });
     } catch (error) {
-      const allowed = narrowed ? null : withoutBlockedSites(options, error);
+      const allowed = narrowed || receivedUsage ? null : withoutBlockedSites(options, error);
       if (allowed) {
         options = allowed;
         narrowed = true;
-        attempt--;
         continue;
       }
-      if (!(error instanceof BadShape) || attempt >= 1) throw friendly(error);
-      options.emit("The answer came back incomplete. Trying once more");
+      throw friendly(error);
     }
   }
 }
@@ -79,83 +87,125 @@ async function runOnce<T extends z.ZodType>(options: Options<T>) {
     );
   }
   const client = new Anthropic({ apiKey, authToken: null });
-  const { model, effort } = MODELS[options.agent];
+  const { model, effort } = modelFor(options.agent, options.mode ?? "standard");
   const format = zodOutputFormat(options.schema);
   const retrieved = new Map<string, Retrieved>();
   const pages: FetchedPage[] = [];
   const messages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: options.content }];
   let container: string | undefined;
-  const used = { web_search: 0, web_fetch: 0 };
+  const used = { web_search: 0, web_fetch: 0, local: 0 };
   const spent = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 };
+  let repair = false;
 
-  for (let turn = 0; turn < MAX_TURNS; turn++) {
+  const fix = (draft: string, pageStart: number) => {
+    if (repair) throw new BadShape();
+    repair = true;
+    options.emit("Repairing the answer using the evidence already gathered");
+    if (draft) messages.push({ role: "assistant", content: draft });
+    const evidence = pages.slice(pageStart).filter((page) => page.kind === "text").map(({ url, data }) => ({
+      url,
+      passages: pickPassages(data, draft || options.system, 2),
+    }));
+    messages.push({ role: "user", content: `Return a complete answer matching the required schema. Preserve supported facts and mark unknowns. Use the evidence already gathered, including these sources and excerpts: ${JSON.stringify({ sources: [...retrieved.values()], evidence })}` });
+  };
+
+  for (let turn = 0; turn < MAX_TURNS + Number(repair); turn++) {
+    const pageStart = pages.length;
     const stream = client.beta.messages.stream(
       {
         model,
         max_tokens: 16000,
         system: options.system,
         messages,
-        tools: buildTools(options, used),
+        tools: repair ? [] : buildTools(options, used),
         output_config: {
           effort,
           format: { type: "json_schema", schema: format.schema },
         },
         cache_control: { type: "ephemeral" },
-        ...(hasFallback(model)
-          ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const }
-          : {}),
+        // Spending a lookup or entering repair changes the tools signed into prior thinking blocks.
+        thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
+        betas: [
+          "thinking-binding-controls-2026-08-01",
+          ...(hasFallback(model) ? ["server-side-fallback-2026-07-01"] : []),
+        ],
+        ...(hasFallback(model) ? { fallbacks: "default" as const } : {}),
         ...(container ? { container } : {}),
       },
       { signal: options.signal },
     );
     stream.on("contentBlock", (block) => report(block, options, retrieved, pages));
+    let completed: Anthropic.Beta.BetaMessage | undefined;
+    stream.on("streamEvent", (event, snapshot) => {
+      if (event.type === "message_stop") completed = snapshot;
+    });
 
     let message: Anthropic.Beta.BetaMessage;
     try {
       message = await stream.finalMessage();
     } catch (error) {
-      if (error instanceof SyntaxError) throw new BadShape();
-      throw error;
+      if (!(error instanceof SyntaxError) || !completed) throw error;
+      // The SDK can reject malformed JSON after receiving the complete usage report.
+      message = completed;
     }
     container = message.container?.id ?? container;
+    const calls = { web_search: 0, web_fetch: 0 };
     for (const block of message.content) {
       if (block.type === "server_tool_use" && (block.name === "web_search" || block.name === "web_fetch")) {
-        used[block.name]++;
+        calls[block.name]++;
       }
     }
-    spent.input += message.usage.input_tokens;
-    spent.cacheWrite += message.usage.cache_creation_input_tokens ?? 0;
-    spent.cacheRead += message.usage.cache_read_input_tokens ?? 0;
-    spent.output += message.usage.output_tokens;
+    used.web_search += calls.web_search;
+    used.web_fetch += calls.web_fetch;
+    const usage = {
+      agent: options.agent, model: message.model, repair,
+      input: message.usage.input_tokens,
+      cacheWrite: message.usage.cache_creation_input_tokens ?? 0,
+      cacheRead: message.usage.cache_read_input_tokens ?? 0,
+      output: message.usage.output_tokens,
+      searches: message.usage.server_tool_use?.web_search_requests ?? calls.web_search,
+      pageReads: message.usage.server_tool_use?.web_fetch_requests ?? calls.web_fetch,
+    };
+    options.usage?.(usage);
+    for (const key of ["input", "cacheWrite", "cacheRead", "output"] as const) spent[key] += usage[key];
     console.log(`[tokens] ${options.agent} turn ${turn + 1}, running total:`, JSON.stringify(spent));
 
     if (message.stop_reason === "refusal") {
       throw new AgentError("Claude declined this request. Check the document and try again.");
     }
-    if (message.stop_reason === "schema_enforcement_failed") throw new BadShape();
+    const text = message.content.filter((b) => b.type === "text").at(-1)?.text ?? "";
+    if (message.stop_reason === "schema_enforcement_failed") {
+      fix(text, pageStart);
+      continue;
+    }
 
     if (message.stop_reason === "pause_turn") {
+      if (repair) throw new BadShape();
       messages.push({ role: "assistant", content: message.content });
       continue;
     }
     if (message.stop_reason === "tool_use") {
+      if (repair) throw new BadShape();
       messages.push({ role: "assistant", content: message.content });
-      messages.push({ role: "user", content: await runLocal(message, options, retrieved) });
+      messages.push({ role: "user", content: await runLocal(message, options, retrieved, used) });
       continue;
     }
     if (message.stop_reason !== "end_turn") {
       throw new AgentError(`The answer was cut short (${message.stop_reason}). Try again.`);
     }
 
-    const text = message.content.filter((b) => b.type === "text").at(-1)?.text ?? "";
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new BadShape();
+      fix(text, pageStart);
+      continue;
     }
     const checked = options.schema.safeParse(parsed);
-    if (!checked.success) throw new BadShape();
+    if (!checked.success) {
+      fix(text, pageStart);
+      continue;
+    }
     return { data: checked.data as z.infer<T>, retrieved: [...retrieved.values()], pages };
   }
   throw new AgentError("This step used too many lookups without finishing. Try again.");
@@ -164,9 +214,10 @@ async function runOnce<T extends z.ZodType>(options: Options<T>) {
 // max_uses applies to each request, so subtract what earlier turns used.
 function buildTools(
   options: Options<z.ZodType>,
-  used: { web_search: number; web_fetch: number },
+  used: { web_search: number; web_fetch: number; local: number },
 ): Anthropic.Beta.BetaToolUnion[] {
-  const tools: Anthropic.Beta.BetaToolUnion[] = (options.localTools ?? []).map((tool) => {
+  const available = used.local < (options.localUses ?? Infinity) ? options.localTools : undefined;
+  const tools: Anthropic.Beta.BetaToolUnion[] = (available ?? []).map((tool) => {
     const { $schema, ...schema } = z.toJSONSchema(tool.input) as Record<string, unknown>;
     return {
       name: tool.name,
@@ -175,20 +226,20 @@ function buildTools(
       eager_input_streaming: true,
     };
   });
-  if (options.search) {
+  if (options.search && used.web_search < options.search.maxUses) {
     tools.push({
       type: "web_search_20260318",
       name: "web_search",
-      max_uses: Math.max(1, options.search.maxUses - used.web_search),
+      max_uses: options.search.maxUses - used.web_search,
       allowed_domains: options.search.domains,
       allowed_callers: ["direct"],
     });
   }
-  if (options.fetch) {
+  if (options.fetch && used.web_fetch < options.fetch.maxUses) {
     tools.push({
       type: "web_fetch_20260318",
       name: "web_fetch",
-      max_uses: Math.max(1, options.fetch.maxUses - used.web_fetch),
+      max_uses: options.fetch.maxUses - used.web_fetch,
       allowed_domains: options.fetch.domains,
       max_content_tokens: MAX_PAGE_TOKENS,
       allowed_callers: ["direct"],
@@ -238,6 +289,7 @@ async function runLocal(
   message: Anthropic.Beta.BetaMessage,
   options: Options<z.ZodType>,
   retrieved: Map<string, Retrieved>,
+  used: { local: number },
 ): Promise<Block[]> {
   const calls = message.content.filter((b) => b.type === "tool_use");
   return Promise.all(
@@ -252,6 +304,8 @@ async function runLocal(
       if (!tool) return fail("Unknown tool");
       const input = tool.input.safeParse(call.input);
       if (!input.success) return fail(`Invalid input: ${z.prettifyError(input.error)}`);
+      if (used.local >= (options.localUses ?? Infinity)) return fail("Lookup budget exhausted");
+      used.local++;
       options.emit(tool.label(input.data));
       try {
         const result = await tool.run(input.data);
@@ -277,7 +331,7 @@ function hostAndFile(url: string) {
 function friendly(error: unknown): Error {
   if (error instanceof AgentError) return error;
   if (error instanceof BadShape) {
-    return new AgentError("The answer came back incomplete twice. Try this step again.");
+    return new AgentError("The answer could not be repaired. Try this step again.");
   }
   if (error instanceof Anthropic.AuthenticationError) {
     return new AgentError("Claude rejected the API key. Change it at the top of the page, then retry.");

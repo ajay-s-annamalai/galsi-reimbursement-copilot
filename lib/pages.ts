@@ -3,10 +3,12 @@ import type { FetchedPage } from "./runner";
 
 const MAX_PAGES = 60;
 const CHUNK = 500;
-const cache = new Map<string, string>();
+const DAY = 86_400_000;
+const cache = new Map<string, { text: string; expires: number }>();
 
 export const cleanUrl = (u: string) =>
-  u.trim().toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/#.*$/, "").replace(/\/$/, "");
+  u.trim().replace(/^https?:\/\/(www\.)?/i, "").replace(/^([^/?#]+)/, (host) => host.toLowerCase())
+    .replace(/#.*$/, "").replace(/\/$/, "");
 
 /** Keeps pages an agent opened, so the Checker can test claims without downloading them again. */
 export async function rememberPages(pages: FetchedPage[]) {
@@ -18,7 +20,7 @@ export async function rememberPages(pages: FetchedPage[]) {
           : page.data;
       if (!text.trim()) continue;
       cache.delete(cleanUrl(page.url));
-      cache.set(cleanUrl(page.url), text);
+      cache.set(cleanUrl(page.url), { text, expires: Date.now() + DAY });
     } catch {
       continue;
     }
@@ -30,7 +32,18 @@ const terms = (s: string) => new Set(s.toLowerCase().replace(/(\d),(?=\d)/g, "$1
 
 /** The few passages of a remembered page that share the most words and numbers with a claim. */
 export function passagesFor(url: string, claim: string, count = 3): string[] {
-  const text = cache.get(cleanUrl(url))?.replace(/\s+/g, " ");
+  const key = cleanUrl(url);
+  const entry = cache.get(key);
+  if (!entry) return [];
+  if (entry.expires <= Date.now()) {
+    cache.delete(key);
+    return [];
+  }
+  return pickPassages(entry.text, claim, count);
+}
+
+export function pickPassages(source: string, claim: string, count: number): string[] {
+  const text = source.replace(/\s+/g, " ");
   if (!text) return [];
   const wanted = terms(claim);
   const chunks: { at: number; text: string; score: number }[] = [];

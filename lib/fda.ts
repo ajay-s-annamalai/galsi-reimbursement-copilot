@@ -1,6 +1,11 @@
 import type { FdaRecord } from "./schemas";
 
 const BASE = "https://api.fda.gov/device";
+const DAY = 86_400_000;
+const publicLookups = new Map<string, {
+  expires: number;
+  result: Promise<Record<string, any>[]>;
+}>();
 
 export class FdaUnavailable extends Error {}
 
@@ -24,14 +29,14 @@ function recordUrl(id: string): string {
     : `${cdrh}/cfpmn/pmn.cfm?ID=${id}`;
 }
 
-async function query(path: string, search: string, limit: number, sort?: string) {
+async function query(path: string, search: string, limit: number, sort?: string, cachePublic = false) {
   const params = new URLSearchParams({ search, limit: String(limit) });
   if (sort) params.set("sort", sort);
   let response: Response;
   try {
     response = await fetch(`${BASE}/${path}.json?${params}`, {
       signal: AbortSignal.timeout(15000),
-      cache: "no-store",
+      ...(cachePublic ? { next: { revalidate: DAY / 1000 } } : { cache: "no-store" }),
     });
   } catch {
     throw new FdaUnavailable("FDA's database did not respond. Try again in a moment.");
@@ -42,6 +47,20 @@ async function query(path: string, search: string, limit: number, sort?: string)
   }
   const body = await response.json();
   return (body.results ?? []) as Record<string, any>[];
+}
+
+function publicLookup(path: string, search: string, limit: number, sort?: string) {
+  const key = JSON.stringify([path, search, limit, sort]);
+  const cached = publicLookups.get(key);
+  if (cached && cached.expires > Date.now()) return cached.result;
+  publicLookups.delete(key);
+  const result = query(path, search, limit, sort, true).catch((error) => {
+    if (publicLookups.get(key)?.result === result) publicLookups.delete(key);
+    throw error;
+  });
+  publicLookups.set(key, { expires: Date.now() + DAY, result });
+  if (publicLookups.size > 256) publicLookups.delete(publicLookups.keys().next().value!);
+  return result;
 }
 
 function toRecord(r: Record<string, any>): FdaRecord {
@@ -67,13 +86,15 @@ const words = (text: string) =>
 const allOf = (field: string, terms: string[]) => terms.map((t) => `${field}:${t}`).join(" AND ");
 
 export async function lookup(id: string): Promise<FdaRecord | null> {
-  const rows = await query("510k", `k_number:"${id}"`, 1);
+  const number = normalizeNumber(id);
+  if (!number) return null;
+  const rows = await publicLookup("510k", `k_number:"${number}"`, 1);
   return rows[0] ? toRecord(rows[0]) : null;
 }
 
 export async function byProductCode(code: string): Promise<FdaRecord[]> {
   if (!/^[A-Za-z]{3}$/.test(code)) return [];
-  const rows = await query(
+  const rows = await publicLookup(
     "510k",
     `product_code:"${code.toUpperCase()}"`,
     8,

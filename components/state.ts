@@ -8,8 +8,10 @@ import type {
   Profile,
   Retrieved,
   Value,
+  TokenUsage,
 } from "@/lib/schemas";
 import { KEY_HEADER } from "@/lib/key";
+import type { ResearchMode } from "@/lib/research-mode";
 
 export type Step = "start" | "confirm" | "match" | "plan";
 
@@ -38,6 +40,7 @@ export type CaseFile = {
   price: string;
   before: { setting: string; plan: Plan } | null;
   agents: Record<AgentName, AgentState>;
+  mode: ResearchMode;
 };
 
 const idle: AgentState = { status: "idle", text: "", startedAt: 0, ms: 0 };
@@ -58,6 +61,7 @@ export const EMPTY: CaseFile = {
   price: "",
   before: null,
   agents: { intake: idle, match: idle, plan: idle, value: idle, checker: idle },
+  mode: "standard",
 };
 
 export const AGENTS: { name: AgentName; label: string; job: string }[] = [
@@ -119,11 +123,13 @@ export async function callAgent<T>(
   input: unknown,
   onProgress: (text: string) => void,
   signal: AbortSignal,
+  mode: ResearchMode,
+  onUsage: (usage: TokenUsage) => void,
 ): Promise<{ data: T; retrieved: Retrieved[] }> {
   const key = loadKey();
   const response = await fetch(`/api/agent/${name}`, {
     method: "POST",
-    headers: { "content-type": "application/json", ...(key ? { [KEY_HEADER]: key } : {}) },
+    headers: { "content-type": "application/json", "x-research-mode": mode, ...(key ? { [KEY_HEADER]: key } : {}) },
     body: JSON.stringify(input),
     signal,
   });
@@ -139,6 +145,7 @@ export async function callAgent<T>(
       if (!line) continue;
       const event = JSON.parse(line) as AgentEvent;
       if (event.type === "progress") onProgress(event.text);
+      if (event.type === "usage") onUsage(event.usage);
       if (event.type === "error") throw new Error(event.message);
       if (event.type === "result") return { data: event.data as T, retrieved: event.retrieved };
     }

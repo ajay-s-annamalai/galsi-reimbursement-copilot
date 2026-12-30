@@ -5,6 +5,7 @@ import { cleanUrl, passagesFor, rememberPages } from "./pages";
 import { findQuote, pageTexts } from "./pdf";
 import { safeProfile } from "./privacy";
 import { AgentError, runAgent, type LocalTool } from "./runner";
+import { RESEARCH_BUDGETS, type ResearchMode } from "./research-mode";
 import {
   CheckSchema,
   FACT_FIELDS,
@@ -20,11 +21,18 @@ import {
   type Profile,
   type Retrieved,
   type SourceRef,
+  type TokenUsage,
   type Value,
   type Verdict,
 } from "./schemas";
 
-type Context = { emit: (text: string) => void; signal: AbortSignal; apiKey?: string };
+type Context = {
+  emit: (text: string) => void;
+  signal: AbortSignal;
+  apiKey?: string;
+  mode: ResearchMode;
+  usage: (usage: TokenUsage) => void;
+};
 
 const FDA_FILES = ["accessdata.fda.gov"];
 const GOVERNMENT = ["cms.gov", "fda.gov", "federalregister.gov", "medicare.gov"];
@@ -135,6 +143,8 @@ ${DATA_RULE}`,
     emit: ctx.emit,
     signal: ctx.signal,
     apiKey: ctx.apiKey,
+    mode: ctx.mode,
+    usage: ctx.usage,
     fetch: mustFetch ? { domains: FDA_FILES, maxUses: 1 } : undefined,
   });
 
@@ -248,12 +258,14 @@ export async function match({ profile, ownNumber, pinned }: MatchInput, ctx: Con
     Promise.all(profile.product_codes.slice(0, 4).map(fda.byProductCode)),
     pinned ? fda.lookup(pinned) : null,
   ]);
-  const starting = sameCode.flat().filter((r) => r.k_number !== ownNumber);
+  const starting = [...new Map(sameCode.flat().map((r) => [r.k_number, r])).values()]
+    .filter((r) => r.k_number !== ownNumber && r.k_number !== pinned);
+  const lookupLimit = ctx.mode === "quick" ? 2 : 4;
 
-  const { data, retrieved } = await runAgent({
+  const { data, retrieved, pages } = await runAgent({
     system: `You find FDA-cleared products similar to a founder's product, so the founder can see how comparable products get paid for.
 
-Start from the records supplied, then search more widely, with at most four lookups, made together in one turn. Products in different FDA product codes are often alike, so try the condition, the technology and the intended use separately. Open only the summary of the single most promising record with web_fetch, and compare the others from their records. FDA's site sometimes refuses to open files. If a summary will not open, compare using the record only, set basis to record_only, and do not guess at details.
+Start from the records supplied. Search more widely only if they leave important gaps, with at most ${lookupLimit} lookups in one turn. Try condition, technology or intended use. Open only the summary of the single most promising record with web_fetch. If a summary will not open, use the record, set basis to record_only, and do not guess.
 
 Return up to three candidates, best first.
 - fda_similarity: alike in intended use, patients and technology.
@@ -273,8 +285,8 @@ ${PRIVATE_RULE}
 ${DATA_RULE}`,
     content: [
       text(
-        `Product profile:\n${json(safeProfile(profile))}\n\nRecords already found:\n${json(
-          brief([...(pinnedRecord ? [pinnedRecord] : []), ...starting].slice(0, 12)),
+        `Product profile:\n${json(safeProfile(profile, "match"))}\n\nRecords already found:\n${json(
+          brief([...(pinnedRecord ? [pinnedRecord] : []), ...starting].slice(0, ctx.mode === "quick" ? 6 : 12)),
         )}`,
       ),
     ],
@@ -283,11 +295,15 @@ ${DATA_RULE}`,
     emit: ctx.emit,
     signal: ctx.signal,
     apiKey: ctx.apiKey,
+    mode: ctx.mode,
+    usage: ctx.usage,
     localTools: fdaTools,
+    localUses: lookupLimit,
     fetch: { domains: FDA_FILES, maxUses: 1 },
   });
 
   ctx.emit("Confirming each number with the FDA");
+  await rememberPages(pages);
   const dropped: string[] = [];
   const confirmed = await Promise.all(
     data.candidates.slice(0, 3).map(async (candidate): Promise<Candidate | null> => {
@@ -321,7 +337,9 @@ const coverageTool: LocalTool = {
     const policies = await findPolicies(phrases);
     return {
       content: policies.length
-        ? json(policies.map(({ id, title, level, contractor, url }) => ({ id, title, level, contractor, url })))
+        ? json(policies.map(({ id, title, level, contractor, url }) => ({
+            id, title, level, contractor, url, passages: passagesFor(url, phrases.join(" "), 1),
+          })))
         : "No current policy titles contain those phrases.",
       retrieved: policies.map((p) => ({
         url: p.url,
@@ -338,34 +356,49 @@ export type ResearchInput = {
   answers?: { replaces?: string; clinician?: string; breakthrough?: string };
 };
 
-function researchBrief({ profile, similar, answers }: ResearchInput) {
-  const parts = [`Product profile:\n${json(safeProfile(profile))}`];
+function researchBrief({ profile, similar, answers }: ResearchInput, purpose: "plan" | "value") {
+  const parts = [`Product profile:\n${json(safeProfile(profile, purpose))}`];
+  const retrieved: Retrieved[] = [];
   if (similar) {
-    const { record, ...comparison } = similar;
+    const { record, what_it_is, different, payment_reason, basis } = similar;
     parts.push(
-      `Similar product the founder picked:\n${json({ ...comparison, name: record.device_name, maker: record.applicant, cleared: record.decision_date, product_category: record.product_code_name })}`,
+      `Similar product the founder picked:\n${json({
+        id: record.k_number, name: record.device_name, what_it_is, different, basis,
+        ...(purpose === "plan" ? { payment_reason, product_category: record.product_code_name } : {}),
+      })}`,
     );
+    if (basis === "summary") {
+      const topic = purpose === "plan" ? "indications clinician procedure use treatment setting" : "indications patient condition clinical outcomes";
+      const passages = passagesFor(record.summary_url, `${what_it_is} ${topic}`, 1);
+      if (passages.length) {
+        const title = `FDA summary ${record.k_number}`;
+        parts.push(`Public summary excerpt:\n${json({ title, url: record.summary_url, passages })}`);
+        retrieved.push({ title, url: record.summary_url, note: "" });
+      }
+    }
   } else {
     parts.push(
       `The founder has no close match. Work from the service the clinician performs instead of from a similar product. Extra answers:\n${json({
         what_the_clinician_does: answers?.clinician || "Not sure",
         what_it_replaces: answers?.replaces || "Not sure",
-        fda_breakthrough_device: answers?.breakthrough || "Not sure",
+        ...(purpose === "plan" ? { fda_breakthrough_device: answers?.breakthrough || "Not sure" } : {}),
       })}`,
     );
   }
-  return [text(parts.join("\n\n"))];
+  return { content: [text(parts.join("\n\n"))], retrieved };
 }
 
-async function research<T extends z.ZodType>(options: Parameters<typeof runAgent<T>>[0]) {
+async function research<T extends z.ZodType>(options: Parameters<typeof runAgent<T>>[0], reused: Retrieved[]) {
   const { data, retrieved, pages } = await runAgent(options);
   await rememberPages(pages);
-  return { data, retrieved };
+  return { data, retrieved: [...new Map([...reused, ...retrieved].map((r) => [cleanUrl(r.url), r])).values()] };
 }
 
 export async function plan(input: ResearchInput, ctx: Context) {
   ctx.emit("Working out how this service gets billed");
-  return research({
+  const budget = RESEARCH_BUDGETS[ctx.mode];
+  const brief = researchBrief(input, "plan");
+  const { data, retrieved } = await research({
     system: `You draft a US reimbursement plan for a medical device founder. An expert will review it, and the founder may show it to investors, so report bad news as clearly as good news. ${today()}
 
 Work in this order.
@@ -381,7 +414,7 @@ Work in this order.
 5. Evidence. Compare what payers ask for with what the founder has, and name the next study that would close the biggest gap.
 6. Routes. Always give one route for now and one for later. If insurance is years away, route_now should be a direct sale, subscription, employer or patient payment, naming the likely first buyer. Do not steer the founder down a path that is failing for the similar product without saying so.
 
-Use search_medicare_policies first. You have three web searches and two page reads, so make each one count. Prefer web pages to PDFs.
+Use search_medicare_policies first. It may include relevant cached passages. Only open pages when those passages are insufficient. You have ${budget.planSearch} web searches and ${budget.planFetch} page reads. Prefer web pages to PDFs.
 Give CPT and HCPCS numbers with your own plain description. Do not copy official code descriptions.
 fit is never certain. Use may_fit, unlikely, or fallback for an unlisted code.
 List at most 3 codes, 4 coverage entries and 2 evidence gaps, most important first. Merge regional policies that say the same thing into one entry and name how many contractors.
@@ -392,49 +425,86 @@ ${PLAIN}
 ${SOURCE_RULE}
 ${PRIVATE_RULE}
 ${DATA_RULE}`,
-    content: researchBrief(input),
+    content: brief.content,
     schema: PlanSchema,
     agent: "plan",
     emit: ctx.emit,
     signal: ctx.signal,
     apiKey: ctx.apiKey,
+    mode: ctx.mode,
+    usage: ctx.usage,
     localTools: [coverageTool],
-    search: { domains: [...GOVERNMENT, ...INSURERS, ...CODING, ...RESEARCH], maxUses: 3 },
-    fetch: { domains: [...GOVERNMENT, ...INSURERS, ...CODING, ...RESEARCH], maxUses: 2 },
-  });
+    localUses: 1,
+    search: { domains: [...GOVERNMENT, ...INSURERS, ...CODING, ...RESEARCH], maxUses: budget.planSearch },
+    fetch: { domains: [...GOVERNMENT, ...INSURERS, ...CODING, ...RESEARCH], maxUses: budget.planFetch },
+  }, brief.retrieved);
+  return {
+    data: {
+      ...data,
+      codes: data.codes.slice(0, 3),
+      coverage: data.coverage.slice(0, 4),
+      evidence_gaps: data.evidence_gaps.slice(0, 2),
+    },
+    retrieved,
+  };
 }
+
+const coreValueSchema = ValueSchema.omit({ patients_in_us: true, patients_per_site_year: true, similar_product_results: true });
 
 export async function value(input: ResearchInput, ctx: Context) {
   ctx.emit("Looking for what current care costs");
-  return research({
+  const budget = RESEARCH_BUDGETS[ctx.mode];
+  const detailed = ctx.mode === "deep";
+  const brief = researchBrief(input, "value");
+  const options = {
     system: `You research the economic case for a medical device so that code can calculate a break-even point. ${today()}
 
 Find, for the US:
 - care_cost_per_patient_year: what caring for this condition costs per patient per year. Prefer Medicare or large claims studies. This figure drives the calculation, so it must be dollars per patient per year. If the best source uses another period, set found to false and explain in meaning.
-- patients_in_us: how many people have the condition in a year.
-- patients_per_site_year: how many such patients a typical clinic or hospital treats in a year.
+${detailed ? "- patients_in_us: how many people have the condition in a year.\n- patients_per_site_year: how many such patients a typical clinic or hospital treats in a year." : ""}
 For each figure give low and high (equal if the source gives one number), the unit, the year the data describes, and in meaning exactly which patients and costs it covers.
 If you cannot find a figure, set found to false, low and high to 0, and say in meaning what you looked for. Never estimate from memory.
-You have three web searches and one page read. Prefer abstracts and web pages to PDFs.
+You have ${budget.valueSearch} web searches and ${budget.valueFetch} page reads. Prefer abstracts and web pages to PDFs.
 
 Then identify the buyer (who would pay for the product at first) and the saver (who keeps the money if care gets cheaper). These often differ: a clinic may buy a device while Medicare gets the savings. Set same_party and explain in buyer_saver_note.
 savings_come_from: up to 2 ways a product like this could lower costs, such as fewer visits. Word them as possibilities.
-similar_product_results: up to 2 published results for similar products, including results that show no benefit. These are not the founder's results.
+${detailed ? "Include up to 2 published results for similar products, including results that show no benefit. These are not the founder's results." : ""}
 Do not calculate break-even or claim that the founder's product saves money.
 
 ${PLAIN}
 ${SOURCE_RULE}
 ${PRIVATE_RULE}
 ${DATA_RULE}`,
-    content: researchBrief(input),
-    schema: ValueSchema,
-    agent: "value",
+    content: brief.content,
+    agent: "value" as const,
     emit: ctx.emit,
     signal: ctx.signal,
     apiKey: ctx.apiKey,
-    search: { domains: [...RESEARCH, ...GOVERNMENT], maxUses: 3 },
-    fetch: { domains: [...RESEARCH, ...GOVERNMENT], maxUses: 1 },
-  });
+    mode: ctx.mode,
+    usage: ctx.usage,
+    search: { domains: [...RESEARCH, ...GOVERNMENT], maxUses: budget.valueSearch },
+    fetch: { domains: [...RESEARCH, ...GOVERNMENT], maxUses: budget.valueFetch },
+  };
+  if (detailed) {
+    const { data, retrieved } = await research({ ...options, schema: ValueSchema }, brief.retrieved);
+    return { data: { ...data, savings_come_from: data.savings_come_from.slice(0, 2), similar_product_results: data.similar_product_results.slice(0, 2) }, retrieved };
+  }
+  const { data, retrieved } = await research({ ...options, schema: coreValueSchema }, brief.retrieved);
+  const deferred = {
+    found: false, low: 0, high: 0, unit: "", year: "",
+    meaning: "Available in Deep research mode.", source: { url: "", title: "", date: "" },
+  };
+  return {
+    data: {
+      ...data,
+      savings_come_from: data.savings_come_from.slice(0, 2),
+      patients_in_us: deferred,
+      patients_per_site_year: deferred,
+      similar_product_results: [],
+      marketEstimatesDeferred: true,
+    },
+    retrieved,
+  };
 }
 
 type Claim = { id: string; claim: string; source: SourceRef };
@@ -472,6 +542,9 @@ export type CheckerInput = { plan: Plan | null; value: Value | null; retrieved: 
 export async function checker({ plan, value, retrieved }: CheckerInput, ctx: Context) {
   const claims = claimsFrom(plan, value);
   const verdicts: Check["verdicts"] = {};
+  const budget = RESEARCH_BUDGETS[ctx.mode];
+  const duplicateOf = new Map<string, Claim>();
+  const seenClaims = new Map<string, Claim>();
   const set = (claim: Claim, verdict: Verdict, note: string) => {
     verdicts[claim.id] = { verdict, note, stale: isStale(claim.source.date) };
   };
@@ -488,12 +561,23 @@ export async function checker({ plan, value, retrieved }: CheckerInput, ctx: Con
       set(claim, "source_not_seen", "The link given was not among the pages the tool opened.");
       continue;
     }
+    if (ctx.mode !== "deep" && /^(evidence|results)\./.test(claim.id)) {
+      set(claim, "not_reviewed", "Available for verification in Deep research mode.");
+      continue;
+    }
+    const key = json([cleanUrl(claim.source.url), claim.claim.trim()]);
+    const earlier = seenClaims.get(key);
+    if (earlier) {
+      duplicateOf.set(claim.id, earlier);
+      continue;
+    }
+    seenClaims.set(key, claim);
     toRead.push({
       id: claim.id,
       claim: claim.claim,
       url: claim.source.url,
       listing: seen.note,
-      passages: passagesFor(claim.source.url, claim.claim),
+      passages: passagesFor(claim.source.url, claim.claim, ctx.mode === "deep" ? 3 : 2),
     });
   }
 
@@ -508,7 +592,7 @@ export async function checker({ plan, value, retrieved }: CheckerInput, ctx: Con
     const { data } = await runAgent({
       system: `You check claims in a draft reimbursement plan against their sources. Someone else wrote the claims. Your job is to catch mistakes, not to defend them. ${today()}
 
-passages holds the parts of the source page that best match the claim, picked by our own code. Judge from them when they settle the claim. Open the URL with web_fetch only when passages is empty or does not settle it and the listing is not enough. You have three page reads, so use them on billing codes, coverage and dollar figures first. The listing field is text our own code read from Medicare's coverage database. You can rely on it for a policy's title, level, contractor and dates, but not for what the policy says.
+passages holds the parts of the source page that best match the claim, picked by our own code. Judge from them when they settle the claim. Open the URL with web_fetch only when passages is empty or does not settle it and the listing is not enough. You have ${budget.checkerFetch} page reads, so use them on billing codes, coverage and dollar figures first. The listing field may describe a policy's title, level, contractor and dates. It does not establish what the policy says.
 - supported: the source clearly says this, including any numbers.
 - partly: part is supported, or the claim is stronger than the source.
 - not_supported: the source says something different, or you opened the page and it does not mention it.
@@ -520,14 +604,21 @@ ${DATA_RULE}`,
       agent: "checker",
       emit: ctx.emit,
       signal: ctx.signal,
-    apiKey: ctx.apiKey,
-      fetch: { domains: hosts, maxUses: 3 },
+      apiKey: ctx.apiKey,
+      mode: ctx.mode,
+      usage: ctx.usage,
+      fetch: { domains: hosts, maxUses: budget.checkerFetch },
     });
     for (const { id } of toRead) {
       const claim = claims.find((c) => c.id === id)!;
       const found = data.verdicts.find((v) => v.id === claim.id);
       set(claim, found?.verdict ?? "could_not_open", found?.note ?? "This claim was not checked.");
     }
+  }
+  for (const claim of claims) {
+    const earlier = duplicateOf.get(claim.id);
+    const result = earlier && verdicts[earlier.id];
+    if (result) set(claim, result.verdict, result.note);
   }
   return { data: { verdicts, bad_k_numbers } satisfies Check, retrieved: [] as Retrieved[] };
 }

@@ -9,6 +9,7 @@ export const VERDICT_TEXT: Record<Verdict, string> = {
   could_not_open: "Couldn't open source",
   no_source: "No source found",
   source_not_seen: "Source not confirmed",
+  not_reviewed: "Not reviewed",
 };
 
 export const unconfirmed = (check: Check | null, id: string) =>

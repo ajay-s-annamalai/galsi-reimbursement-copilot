@@ -1,13 +1,14 @@
 import * as agents from "@/lib/agents";
 import { KEY_HEADER } from "@/lib/key";
-import type { AgentEvent, AgentName, Retrieved } from "@/lib/schemas";
+import { researchMode, type ResearchMode } from "@/lib/research-mode";
+import type { AgentEvent, AgentName, Retrieved, TokenUsage } from "@/lib/schemas";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 600;
 
 type Run = (
   input: any,
-  ctx: { emit: (text: string) => void; signal: AbortSignal; apiKey?: string },
+  ctx: { emit: (text: string) => void; signal: AbortSignal; apiKey?: string; mode: ResearchMode; usage: (usage: TokenUsage) => void },
 ) => Promise<{ data: unknown; retrieved: Retrieved[] }>;
 
 const RUNS: Record<AgentName, Run> = {
@@ -39,6 +40,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ nam
           emit: (text) => send({ type: "progress", text }),
           signal: abort.signal,
           apiKey: request.headers.get(KEY_HEADER) ?? undefined,
+          mode: researchMode(request.headers.get("x-research-mode")),
+          usage: (usage) => send({ type: "usage", usage }),
         });
         send({ type: "result", ...result });
       } catch (error) {
